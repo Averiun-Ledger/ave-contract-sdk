@@ -3,8 +3,11 @@
 use std::{
     collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
-    sync::Arc,
-    time::Instant,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use ave_common::{
@@ -12,13 +15,13 @@ use ave_common::{
     identity::{DigestIdentifier, HashAlgorithm, hash_borsh},
 };
 use borsh::BorshDeserialize;
-use wasmtime::{ExternType, FuncType, Linker, Module, Store, Trap, ValType};
+use wasmtime::{ExternType, FuncType, Linker, Module, Store, Trap, UpdateDeadline, ValType};
 
 use crate::runtime::{
     InvalidModuleKind, ResolvedMachineSpec, RuntimeError, WasmLimits,
     config::{
-        MAX_FUEL, MAX_FUEL_COMPILATION, MIN_FLEET_MEMORY_BYTES,
-        create_secure_wasmtime_config, declared_min_memory_bytes,
+        EPOCH_TICK, MAX_FUEL, MAX_FUEL_COMPILATION, MIN_FLEET_MEMORY_BYTES,
+        NO_EPOCH_DEADLINE_TICKS, create_secure_wasmtime_config, declared_min_memory_bytes,
     },
     executor::{ExecutionResult, ExecutionStats},
     host::{MemoryManager, generate_linker},
@@ -47,6 +50,15 @@ pub struct ContractRuntime {
     limits: WasmLimits,
     linker: Linker<MemoryManager>,
     metrics: Option<Arc<ContractMetrics>>,
+    /// Stops the epoch ticker thread on drop. Shared so cloned handles
+    /// (if any) keep the same lifetime as the original runtime.
+    epoch_shutdown: Arc<AtomicBool>,
+}
+
+impl Drop for ContractRuntime {
+    fn drop(&mut self) {
+        self.epoch_shutdown.store(true, Ordering::Relaxed);
+    }
 }
 
 impl ContractRuntime {
@@ -59,11 +71,32 @@ impl ContractRuntime {
             .map_err(|e| RuntimeError::EngineCreation(format!("{e:#}")))?;
         let linker = generate_linker(&engine)
             .map_err(|e| RuntimeError::EngineCreation(format!("linker setup failed: {e}")))?;
+        // Single shared epoch clock for every execution on this engine:
+        // absolute per-execution deadlines on one monotonic timeline can
+        // neither fire early nor starve each other however many executions
+        // run concurrently. The thread exits when the runtime is dropped.
+        let epoch_shutdown = Arc::new(AtomicBool::new(false));
+        {
+            let engine = engine.clone();
+            let shutdown = Arc::clone(&epoch_shutdown);
+            std::thread::Builder::new()
+                .name("wasmtime-epoch-tick".to_owned())
+                .spawn(move || {
+                    while !shutdown.load(Ordering::Relaxed) {
+                        std::thread::sleep(EPOCH_TICK);
+                        engine.increment_epoch();
+                    }
+                })
+                .map_err(|e| {
+                    RuntimeError::EngineCreation(format!("epoch ticker spawn failed: {e}"))
+                })?;
+        }
         Ok(Self {
             engine,
             limits,
             linker,
             metrics: None,
+            epoch_shutdown,
         })
     }
 
@@ -226,6 +259,10 @@ impl ContractRuntime {
         let (context, state_ptr) = generate_context(initial_state, &self.limits)?;
         let mut store = Store::new(&self.engine, context);
         store.limiter(|data| &mut data.store_limits);
+        // Build-time validation has no wall-clock deadline (bounded by
+        // fuel and the cargo build timeout): opt out explicitly, as
+        // epoch-instrumented code traps immediately on the default.
+        store.set_epoch_deadline(NO_EPOCH_DEADLINE_TICKS);
         store
             .set_fuel(MAX_FUEL_COMPILATION)
             .map_err(|e| RuntimeError::FuelLimitError(format!("{e:#}")))?;
@@ -269,13 +306,53 @@ impl ContractRuntime {
         is_owner: bool,
     ) -> Result<(ExecutionResult, ExecutionStats), RuntimeError> {
         let started_at = Instant::now();
-        let result = self.execute_inner(module, state, init_state, event, is_owner);
+        // No wall-clock deadline: only for harnesses and off-chain tools.
+        // Production always uses `execute_with_deadline`.
+        let result = self.execute_inner(
+            module,
+            state,
+            init_state,
+            event,
+            is_owner,
+            NO_EPOCH_DEADLINE_TICKS,
+        );
 
         if let Some(metrics) = &self.metrics {
             // Business outcome, not host outcome: a contract that
             // rejects (`success: false`) executed fine — counting it
             // as "success" lies in dashboards. Only traps and host
             // failures are "error".
+            let result_label = match &result {
+                Ok((execution, _)) if execution.success => "accepted",
+                Ok(_) => "rejected",
+                Err(_) => "error",
+            };
+            metrics.observe_contract_execution(result_label, started_at.elapsed());
+        }
+
+        result
+    }
+
+    /// Executes like [`execute`](Self::execute) but interrupts the guest
+    /// once `deadline` elapses, returning
+    /// [`RuntimeError::DeadlineExceeded`] instead of hanging a worker.
+    /// The deadline is wall-clock, never a vote: callers must treat it
+    /// as an unavailable node, not as a verdict on the contract.
+    pub fn execute_with_deadline(
+        &self,
+        module: &CompiledModule,
+        state: &ValueWrapper,
+        init_state: &ValueWrapper,
+        event: &ValueWrapper,
+        is_owner: bool,
+        deadline: Duration,
+    ) -> Result<(ExecutionResult, ExecutionStats), RuntimeError> {
+        let ticks = deadline.as_millis().div_ceil(EPOCH_TICK.as_millis()).max(1);
+        let ticks = u64::try_from(ticks).unwrap_or(NO_EPOCH_DEADLINE_TICKS);
+        let started_at = Instant::now();
+        let result = self.execute_inner(module, state, init_state, event, is_owner, ticks);
+
+        if let Some(metrics) = &self.metrics {
             let result_label = match &result {
                 Ok((execution, _)) if execution.success => "accepted",
                 Ok(_) => "rejected",
@@ -294,6 +371,7 @@ impl ContractRuntime {
         init_state: &ValueWrapper,
         event: &ValueWrapper,
         is_owner: bool,
+        epoch_deadline_ticks: u64,
     ) -> Result<(ExecutionResult, ExecutionStats), RuntimeError> {
         let (context, state_ptr, init_state_ptr, event_ptr) =
             generate_execution_context(state, init_state, event, &self.limits)?;
@@ -303,6 +381,15 @@ impl ContractRuntime {
         store
             .set_fuel(MAX_FUEL)
             .map_err(|e| RuntimeError::FuelLimitError(format!("{e:#}")))?;
+        // Every store needs an explicit deadline once epoch interruption
+        // is enabled, or the guest traps immediately (deadline 0).
+        store.set_epoch_deadline(epoch_deadline_ticks);
+        store.epoch_deadline_callback(|mut ctx| {
+            // Flag, not error matching: the trap surfaces wrapped and the
+            // flag tells it apart from any other failure deterministically.
+            ctx.data_mut().deadline_fired = true;
+            Err::<UpdateDeadline, _>(wasmtime::Error::msg("epoch deadline exceeded"))
+        });
 
         let instance = self
             .linker
@@ -366,6 +453,12 @@ impl ContractRuntime {
                 ))
             }
             Err(e) => {
+                // Wall-clock deadline first: a slow machine must step down
+                // (unavailable), never vote against the contract. Checked
+                // via flag because the trap surfaces wrapped.
+                if store.data().deadline_fired {
+                    return Err(RuntimeError::DeadlineExceeded);
+                }
                 // Typed out-of-fuel: deterministic (same fuel budget
                 // everywhere), so callers can return a verdict instead
                 // of treating it like a broken node. The stats would

@@ -14,6 +14,10 @@ pub struct MemoryManager {
     pub store_limits: StoreLimits,
     max_single_alloc: usize,
     max_total_memory: usize,
+    /// Set by the epoch-deadline callback when wall-clock time runs out.
+    /// Read once the guest call returns an error to tell a deadline trap
+    /// apart from any other failure.
+    pub deadline_fired: bool,
 }
 
 impl MemoryManager {
@@ -32,6 +36,7 @@ impl MemoryManager {
                 .build(),
             max_single_alloc: limits.max_single_alloc,
             max_total_memory: limits.max_total_memory,
+            deadline_fired: false,
         }
     }
 

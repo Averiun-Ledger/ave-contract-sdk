@@ -30,7 +30,7 @@ serde_json = "1.0.154"
 thiserror = "2.0.21"
 borsh = { version = "1.8.1", features = ["derive"] }
 ave-common = { path = "../ave/common", version = "0.10.0", default-features = false, features = ["value-wrapper"] }
-wasmtime = { version = "=49.0.3", optional = true }
+wasmtime = { version = "=49.0.5", optional = true }
 prometheus-client = { version = "0.25.1", optional = true }
 
 [lib]

@@ -75,6 +75,12 @@ pub enum RuntimeError {
     #[error("contract ran out of fuel after consuming {consumed} units")]
     OutOfFuel { consumed: u64 },
 
+    /// The contract exceeded its wall-clock deadline. NOT deterministic
+    /// (depends on machine speed): callers must treat the node as
+    /// unavailable instead of voting on the contract.
+    #[error("contract exceeded wall-clock deadline")]
+    DeadlineExceeded,
+
     /// The store fuel could not be configured.
     #[error("fuel limit error: {0}")]
     FuelLimitError(String),

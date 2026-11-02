@@ -8,6 +8,7 @@ use crate::runtime::{
     ContractError, ContractRuntime, InvalidModuleKind, ResolvedMachineSpec, RuntimeError,
     WasmLimits,
 };
+use ave_common::ValueWrapper;
 
 #[test]
 fn wasm_limits_build_clamps_values() {
@@ -290,4 +291,46 @@ fn write_contract_data_matches_borsh_encoding() {
             "staged bytes must be byte-identical to borsh"
         );
     }
+}
+
+#[test]
+fn epoch_deadline_interrupts_wall_clock_loop() {
+    use std::time::Duration;
+
+    // Each iteration copies 1 MiB through a host call: milliseconds of
+    // wall time for negligible fuel, so the deadline (not fuel) fires.
+    // A pure-wasm spin would race fuel exhaustion instead.
+    let wat = r#"(module
+        (import "env" "pointer_len" (func (param i32) (result i32)))
+        (import "env" "alloc" (func (param i32) (result i32)))
+        (import "env" "read_bytes" (func (param i32 i32 i32)))
+        (import "env" "write_bytes" (func (param i32 i32 i32)))
+        (memory (export "memory") 64)
+        (func (export "main_function") (param i32 i32 i32 i32) (result i32)
+            (local $buf i32)
+            (local.set $buf (call 1 (i32.const 1048576)))
+            (loop $again
+                (call 3 (local.get $buf) (local.get $buf) (i32.const 1048576))
+                (br $again))
+            i32.const 0)
+    )"#;
+    let wasm = wat::parse_str(wat).unwrap();
+    let runtime = ContractRuntime::new(None).unwrap();
+    let (module, _) = runtime.compile(&wasm).unwrap();
+    let null = ValueWrapper(serde_json::Value::Null);
+    let err = match runtime.execute_with_deadline(
+        &module,
+        &null,
+        &null,
+        &null,
+        false,
+        Duration::from_millis(300),
+    ) {
+        Ok(_) => panic!("loop should not finish within the deadline"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, RuntimeError::DeadlineExceeded),
+        "expected DeadlineExceeded, got {err:?}"
+    );
 }

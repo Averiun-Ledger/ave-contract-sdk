@@ -3,6 +3,8 @@
 //! Derives memory, stack, table, and fuel limits from a machine specification and
 //! builds the corresponding wasmtime `Config`.
 
+use std::time::Duration;
+
 use wasmtime::{Config, OptLevel};
 
 /// Detected machine resources used to size the WASM limits.
@@ -154,6 +156,14 @@ pub fn declared_min_memory_bytes(wasm: &[u8]) -> Option<u64> {
 pub const MAX_FUEL: u64 = 10_000_000;
 /// Fuel budget used while validating a module.
 pub const MAX_FUEL_COMPILATION: u64 = 50_000_000;
+/// How often the shared epoch ticker advances the engine clock.
+/// Execution deadlines are expressed as a multiple of this tick.
+pub const EPOCH_TICK: Duration = Duration::from_millis(100);
+/// Deadline for executions without a wall-clock limit (build-time
+/// validation, harnesses). Must stay far from `u64::MAX`:
+/// `set_epoch_deadline` adds it to the current epoch and overflows
+/// on `u64::MAX`.
+pub const NO_EPOCH_DEADLINE_TICKS: u64 = u64::MAX >> 1;
 
 /// Creates a wasmtime `Config` with fuel metering and the given limits applied.
 ///
@@ -166,6 +176,10 @@ pub const MAX_FUEL_COMPILATION: u64 = 50_000_000;
 pub fn create_secure_wasmtime_config(limits: &WasmLimits) -> Config {
     let mut config = Config::default();
     config.consume_fuel(true);
+    // Epoch checks let a watchdog stop a runaway guest: unlike fuel,
+    // the deadline is wall-clock and therefore never a vote — callers
+    // map its trap to unavailable instead of judging the contract.
+    config.epoch_interruption(true);
     config.max_wasm_stack(limits.max_wasm_stack);
     config.cranelift_opt_level(OptLevel::Speed);
     config.cranelift_nan_canonicalization(true);
