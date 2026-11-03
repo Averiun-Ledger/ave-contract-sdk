@@ -7,6 +7,12 @@ edition = "2024"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 chrono = { version = "=0.4.45", default-features = false, features = ["alloc"] }
+# Local checkout: development/experimental images only. Production
+# images do NOT bundle this folder, so a `path` dependency breaks
+# the build there by design (build.sh --prod fails loudly on it).
+# For production, delete the `path` line below and uncomment the
+# crates.io line. The frozen lockfile must then resolve the published
+# crate (re-freeze it as part of the pin promotion).
 ave-contract-sdk = { path = "/home/ale/dev/ave-contract-sdk", version = "=0.8.0" }
 # ave-contract-sdk = "=0.8.0"
 
